@@ -48,6 +48,7 @@ GOMOD
 git init -q "$tmp/repo"
 git -C "$tmp/repo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
 git -C "$tmp/repo" -c user.name=t -c user.email=t@example.com tag -a v1.104.5 -m v1.104.5
+git -C "$tmp/repo" tag v1.104.4
 expected_commit="$(git -C "$tmp/repo" rev-parse v1.104.5^{commit})"
 
 # --- helpers ------------------------------------------------------------------
@@ -83,6 +84,10 @@ check "go.mod minimum"                "1.27.1"            "$(get go_min "$out")"
 check "latest stable go (rc ignored)" "1.27.3"            "$(get go_latest "$out")"
 check "chosen go = latest stable"     "1.27.3"            "$(get go_version "$out")"
 check "image tag"                     "v1.104.5-go1.27.3" "$(get image_tag "$out")"
+check "stable release can move latest" "true" "$(get stable "$out")"
+
+out="$(run_script TS_VERSION_OVERRIDE=v1.104.4)"
+check "older release keeps its own tag" "false" "$(get stable "$out")"
 
 out="$(run_script TS_GOMOD_URL="file://$tmp/go-toolchain.mod")"
 check "toolchain directive raises min" "1.27.9" "$(get go_min "$out")"
@@ -90,6 +95,7 @@ check "chosen go never below minimum" "1.27.9" "$(get go_version "$out")"
 
 out="$(run_script TS_VERSION_OVERRIDE=v1.104.5 GO_VERSION_OVERRIDE=1.26.10)"
 check "go override wins"               "1.26.10"            "$(get go_version "$out")"
+check "older Go keeps its own tag"     "false"              "$(get stable "$out")"
 check "image tag with override"        "v1.104.5-go1.26.10" "$(get image_tag "$out")"
 
 out="$(run_script TS_VERSION_OVERRIDE=1.104.5)"

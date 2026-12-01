@@ -10,7 +10,8 @@
 #   go_min      minimum Go required by that tag's go.mod (go / toolchain directive)
 #   go_latest   newest stable Go release according to go.dev
 #   go_version  Go version to build with: max(go_latest, go_min) unless overridden
-#   image_tag   "<ts_version>-go<go_version>", the unique key of one build
+#   image_tag   tag for this Tailscale and Go version pair
+#   stable      true when both selected versions match the automatic selection
 #
 # Overrides (empty = auto):
 #   TS_VERSION_OVERRIDE  e.g. v1.104.5 (a leading "v" is added if missing)
@@ -51,12 +52,13 @@ fetch() {
 max_version() { printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1; }
 
 # --- Tailscale version --------------------------------------------------------
+ts_latest="$(fetch "$TS_RELEASE_URL" | jq -er '.tag_name')"
+[[ "$ts_latest" =~ $ts_re ]] || die "unexpected latest Tailscale version '${ts_latest}'"
 if [[ -n "$TS_VERSION_OVERRIDE" ]]; then
   ts_version="$TS_VERSION_OVERRIDE"
   [[ "$ts_version" == v* ]] || ts_version="v${ts_version}"
 else
-  ts_version="$(fetch "$TS_RELEASE_URL" | jq -r '.tag_name // empty')"
-  [[ -n "$ts_version" ]] || die "could not read tag_name from ${TS_RELEASE_URL}"
+  ts_version="$ts_latest"
 fi
 [[ "$ts_version" =~ $ts_re ]] || die "unexpected Tailscale version '${ts_version}'"
 ts_minor="${ts_version%.*}"
@@ -84,14 +86,15 @@ go_latest="$(fetch "$GO_DL_URL" | jq -r '[.[] | select(.stable == true)][0].vers
 go_latest="${go_latest#go}"
 [[ "$go_latest" =~ $go_re ]] || die "unexpected latest Go version '${go_latest}' from ${GO_DL_URL}"
 
-if [[ -n "$GO_VERSION_OVERRIDE" ]]; then
-  go_version="$GO_VERSION_OVERRIDE"
-else
-  go_version="$(max_version "$go_latest" "$go_min")"
-fi
+auto_go="$(max_version "$go_latest" "$go_min")"
+go_version="${GO_VERSION_OVERRIDE:-$auto_go}"
 [[ "$go_version" =~ $go_re ]] || die "unexpected Go version '${go_version}'"
 
 image_tag="${ts_version}-go${go_version}"
+stable=false
+if [[ "$ts_version" == "$ts_latest" && "$go_version" == "$auto_go" ]]; then
+  stable=true
+fi
 
 # --- output -------------------------------------------------------------------
 emit() {
@@ -107,3 +110,4 @@ emit go_min "$go_min"
 emit go_latest "$go_latest"
 emit go_version "$go_version"
 emit image_tag "$image_tag"
+emit stable "$stable"

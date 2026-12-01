@@ -2,7 +2,7 @@
 #
 # 1. Point a public DNS name (A/AAAA record) at this host.
 # 2. Replace derp.example.com below and open TCP 80, TCP 443 and UDP 3478.
-# 3. docker compose up -d
+# 3. Log the host's tailscaled into your tailnet, then run docker compose up -d.
 #
 # derper obtains a Let's Encrypt certificate automatically (HTTP-01 challenge on
 # port 80). Add the server to your tailnet's ACL "derpMap" afterwards.
@@ -16,7 +16,7 @@ services:
       DERP_CERT_MODE: letsencrypt         # letsencrypt | manual (put <hostname>.crt/.key in /app/certs)
       DERP_ACME_EMAIL: ""                 # optional contact address for Let's Encrypt
       DERP_STUN: "true"                   # STUN on UDP 3478
-      DERP_VERIFY_CLIENTS: "false"        # "true" restricts access to your own tailnet; see below
+      DERP_VERIFY_CLIENTS: "true"         # require the host's tailscaled to admit clients
       # DERP_EXTRA_ARGS: --home blank     # any other derper flag
     ports:
       - "80:80"                           # HTTP: ACME challenge, captive-portal checks
@@ -25,8 +25,12 @@ services:
     volumes:
       - derper-data:/var/lib/derper       # DERP private key (keep it, it identifies this node)
       - derper-certs:/app/certs           # ACME certificate cache, or your own certs in manual mode
-      # To enable DERP_VERIFY_CLIENTS, run tailscaled on the host and mount its socket:
-      # - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
+      - type: bind
+        source: /var/run/tailscale/tailscaled.sock
+        target: /var/run/tailscale/tailscaled.sock
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       # /generate_204 is served on the plain-HTTP port; adjust if you change DERP_HTTP_PORT.
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/generate_204"]

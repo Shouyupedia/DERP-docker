@@ -1,10 +1,3 @@
-# Builds Tailscale's DERP relay (cmd/derper) from the latest upstream release
-# with the latest stable Go, and publishes a multi-arch image to GHCR.
-#
-# Every run first resolves the current upstream versions. One build is keyed by
-# the pair "<tailscale tag>-go<go version>" (for example v1.104.5-go1.27.3), so a
-# new Tailscale release OR a new Go release produces a new image, while a run
-# that finds the pair already published does nothing.
 name: Build derper image
 
 on:
@@ -30,11 +23,10 @@ on:
     paths:
       - Dockerfile
       - docker-entrypoint.sh
+      - scripts/**
       - .github/workflows/build.yml
 
-permissions:
-  contents: write # commit versions.json after a successful publish
-  packages: write # push to ghcr.io
+permissions: {}
 
 concurrency:
   group: build-derper
@@ -43,14 +35,22 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: derper
+  ALPINE_REF: docker.io/library/alpine:3.24
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
 
 jobs:
   resolve:
     name: Resolve upstream versions
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      packages: read
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.decide.outputs.build }}
+      stable: ${{ steps.versions.outputs.stable }}
+      alpine_digest: ${{ steps.decide.outputs.alpine_digest }}
       reason: ${{ steps.decide.outputs.reason }}
       image: ${{ steps.image.outputs.image }}
       ts_version: ${{ steps.versions.outputs.ts_version }}
@@ -61,13 +61,20 @@ jobs:
       go_latest: ${{ steps.versions.outputs.go_latest }}
       image_tag: ${{ steps.versions.outputs.image_tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Image name
         id: image
         env:
           OWNER: ${{ github.repository_owner }}
         run: echo "image=${REGISTRY}/${OWNER,,}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Check release decisions
+        run: |
+          ./scripts/test-resolve-versions.sh
+          bash scripts/test-decide-build.sh
 
       - name: Resolve Tailscale and Go versions
         id: versions
@@ -78,7 +85,7 @@ jobs:
         run: ./scripts/resolve-versions.sh
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -91,35 +98,8 @@ jobs:
           IMAGE_TAG: ${{ steps.versions.outputs.image_tag }}
           GO_VERSION: ${{ steps.versions.outputs.go_version }}
           FORCE: ${{ inputs.force == true || github.event_name == 'push' }}
-        run: |
-          set -euo pipefail
-          golang_ref="docker.io/library/golang:${GO_VERSION}"
-          target_ref="${IMAGE}:${IMAGE_TAG}"
-          build=true
-          reason="${target_ref} is not published yet"
-
-          # The official golang image usually appears a few hours after a Go
-          # release. If it is not there yet, skip quietly; the next scheduled
-          # run retries. Any other registry error is surfaced as a failure.
-          if ! out="$(docker buildx imagetools inspect "$golang_ref" 2>&1)"; then
-            if grep -qiE 'not found|manifest unknown' <<<"$out"; then
-              build=false
-              reason="${golang_ref} is not on Docker Hub yet; retrying on the next run"
-              echo "::warning::${reason}"
-            else
-              echo "::error::could not inspect ${golang_ref}: ${out}"
-              exit 1
-            fi
-          elif [ "$FORCE" = "true" ]; then
-            reason="forced rebuild (${GITHUB_EVENT_NAME})"
-          elif docker buildx imagetools inspect "$target_ref" >/dev/null 2>&1; then
-            build=false
-            reason="${target_ref} is already published"
-          fi
-
-          echo "build=${build}" >> "$GITHUB_OUTPUT"
-          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
-          echo "${reason}"
+          STABLE: ${{ steps.versions.outputs.stable }}
+        run: bash scripts/decide-build.sh
 
       - name: Summary
         env:
@@ -144,7 +124,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build and publish
+    name: Build candidate
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
@@ -154,15 +140,18 @@ jobs:
       TS_VERSION: ${{ needs.resolve.outputs.ts_version }}
       TS_COMMIT: ${{ needs.resolve.outputs.ts_commit }}
       GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+      ALPINE_DIGEST: ${{ needs.resolve.outputs.alpine_digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -170,15 +159,15 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=latest
-            type=raw,value=${{ env.TS_VERSION }}
-            type=raw,value=${{ needs.resolve.outputs.ts_minor }}
+            type=raw,value=latest,enable=${{ needs.resolve.outputs.stable == 'true' }}
+            type=raw,value=${{ env.TS_VERSION }},enable=${{ needs.resolve.outputs.stable == 'true' }}
+            type=raw,value=${{ needs.resolve.outputs.ts_minor }},enable=${{ needs.resolve.outputs.stable == 'true' }}
             type=raw,value=${{ env.IMAGE_TAG }}
           labels: |
             org.opencontainers.image.title=derper
@@ -190,7 +179,7 @@ jobs:
             io.tailscale.derper.go-version=${{ env.GO_VERSION }}
 
       - name: Build for the runner platform
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true
@@ -198,12 +187,15 @@ jobs:
           build-args: |
             GO_VERSION=${{ env.GO_VERSION }}
             TS_VERSION=${{ env.TS_VERSION }}
+            TS_COMMIT=${{ env.TS_COMMIT }}
+            ALPINE_IMAGE=${{ env.ALPINE_REF }}@${{ env.ALPINE_DIGEST }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke test
         run: |
           set -euo pipefail
+          bash scripts/test-entrypoint.sh derper:smoke
           out="$(docker run --rm derper:smoke --version)"
           echo "derper --version: ${out}"
           # Expect upstream's stamped form, e.g. 1.104.5-t73a48057a
@@ -215,34 +207,113 @@ jobs:
           echo "${out}"
           grep -q 'derp.example.com' <<<"${out}" || { echo "::error::entrypoint did not pass DERP_HOSTNAME through to derper"; exit 1; }
 
-      - name: Build and push (multi-arch)
-        uses: docker/build-push-action@v7
+      - name: Stage multi-platform image by digest
+        id: candidate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: ${{ env.PLATFORMS }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          annotations: ${{ steps.meta.outputs.annotations }}
+          annotations: |
+            ${{ steps.meta.outputs.annotations }}
+            index:org.opencontainers.image.base.name=${{ env.ALPINE_REF }}
+            index:org.opencontainers.image.base.digest=${{ env.ALPINE_DIGEST }}
           build-args: |
             GO_VERSION=${{ env.GO_VERSION }}
             TS_VERSION=${{ env.TS_VERSION }}
+            TS_COMMIT=${{ env.TS_COMMIT }}
+            ALPINE_IMAGE=${{ env.ALPINE_REF }}@${{ env.ALPINE_DIGEST }}
           provenance: false
           sbom: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify the published image on every platform
+  verify:
+    name: Verify every platform
+    needs: [resolve, build]
+    permissions:
+      packages: read
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+      TS_VERSION: ${{ needs.resolve.outputs.ts_version }}
+      TS_COMMIT: ${{ needs.resolve.outputs.ts_commit }}
+    steps:
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Scan and smoke-test the candidate on every platform
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          IFS=, read -ra platforms <<<"${PLATFORMS}"
-          for p in "${platforms[@]}"; do
-            printf '%-14s ' "$p"
-            docker run --rm --platform "$p" "${IMAGE}:${IMAGE_TAG}" --version
+          mkdir "$RUNNER_TEMP/trivy-cache"
+          IFS=, read -ra platforms <<<"$PLATFORMS"
+          for platform in "${platforms[@]}"; do
+            docker pull --platform "$platform" "$IMAGE@$DIGEST"
+            docker image save --platform "$platform" -o "$RUNNER_TEMP/derper.tar" "$IMAGE@$DIGEST"
+            docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+              -v "$RUNNER_TEMP/derper.tar:/tmp/derper.tar:ro" \
+              -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+              "$TRIVY_IMAGE" image --input /tmp/derper.tar --platform "$platform" \
+              --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+            version=$(docker run --rm --platform "$platform" "$IMAGE@$DIGEST" --version)
+            [[ "$version" == "${TS_VERSION#v}-t${TS_COMMIT:0:9}" ]]
           done
 
+  publish:
+    name: Publish verified tags
+    needs: [resolve, build, verify]
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish verified tags
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do args+=(--tag "$tag"); done <<<"$TAGS"
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+
+  record:
+    name: Record stable publication
+    needs: [resolve, build, publish]
+    if: needs.resolve.outputs.stable == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+      IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
+      TS_VERSION: ${{ needs.resolve.outputs.ts_version }}
+      TS_COMMIT: ${{ needs.resolve.outputs.ts_commit }}
+      GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
       - name: Record published versions
-        if: github.ref == 'refs/heads/main'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -251,7 +322,8 @@ jobs:
             --arg tailscale_commit "$TS_COMMIT" \
             --arg go "$GO_VERSION" \
             --arg image "${IMAGE}:${IMAGE_TAG}" \
-            '{tailscale: $tailscale, tailscale_commit: $tailscale_commit, go: $go, image: $image}' \
+            --arg digest "$DIGEST" \
+            '{tailscale: $tailscale, tailscale_commit: $tailscale_commit, go: $go, image: $image, digest: $digest}' \
             > versions.json
           git add versions.json
           if git diff --cached --quiet; then
@@ -260,19 +332,5 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "chore: publish derper ${IMAGE_TAG}"
-          git pull --rebase origin main
-          git push origin HEAD:main
-
-      - name: Summary
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          {
-            echo "## Published derper ${IMAGE_TAG}"
-            echo
-            echo "Tailscale \`${TS_VERSION}\` (\`${TS_COMMIT}\`), Go \`${GO_VERSION}\`, platforms \`${PLATFORMS}\`"
-            echo
-            echo '```'
-            echo "${TAGS}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          git pull --rebase
+          git push
