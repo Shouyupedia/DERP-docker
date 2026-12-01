@@ -2,5 +2,6 @@
   "tailscale": "v1.104.7",
   "tailscale_commit": "cbc74fe48ef1b1649f69a4d9a602319427e25102",
   "go": "1.27.4",
-  "image": "ghcr.io/shouyupedia/derper:v1.104.7-go1.27.4"
+  "image": "ghcr.io/shouyupedia/derper:v1.104.7-go1.27.4",
+  "digest": "sha256:958389e86d3b968e28f0c2d507dc8250f2a09d3d9b05ab50b8c78c0b9ded2f74"
 }
